@@ -1,0 +1,62 @@
+# Builds the release tarball on a GitHub runner and attaches it to the tag's release, so no developer machine's
+# paths or user names end up in a published binary. Runs on a pushed v* tag, or by hand for an existing tag.
+# Uses no third-party actions: git, cargo, tar and gh are on the runner.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and (re)attach, e.g. v0.7.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15 # Apple silicon
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the tag
+        run: |
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "bad tag: $TAG"; exit 1 ;; esac
+          git clone --quiet --depth 1 --branch "$TAG" "https://github.com/${GITHUB_REPOSITORY}.git" src
+          test "$(uname -m)" = arm64
+
+      - name: Test
+        if: github.event_name == 'push'
+        working-directory: src
+        run: |
+          brew install age
+          cargo test --locked
+
+      - name: Build
+        working-directory: src
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$PWD=/src" cargo build --release --locked
+          test "$(target/release/credproxy --version)" = "credproxy ${TAG#v}"
+
+      - name: Pack
+        working-directory: src
+        run: |
+          COPYFILE_DISABLE=1 tar -C target/release --uid 0 --gid 0 --uname root --gname wheel --no-xattrs \
+            -czf "../credproxy-$TAG-aarch64-apple-darwin.tar.gz" credproxy
+
+      - name: No build-machine paths or names in the tarball
+        run: |
+          tar -tvzf "credproxy-$TAG-aarch64-apple-darwin.tar.gz"
+          if gzip -dc "credproxy-$TAG-aarch64-apple-darwin.tar.gz" | strings -a | grep -E "/Users/|$USER/"; then
+            echo "the tarball holds a build path"; exit 1
+          fi
+
+      - name: Attach to the release
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "" --draft
+          gh release upload "$TAG" "credproxy-$TAG-aarch64-apple-darwin.tar.gz" --repo "$GITHUB_REPOSITORY" --clobber
+          shasum -a 256 "credproxy-$TAG-aarch64-apple-darwin.tar.gz" | tee -a "$GITHUB_STEP_SUMMARY"
