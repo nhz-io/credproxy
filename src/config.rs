@@ -128,6 +128,10 @@ struct RawRoute {
     max_body: Option<String>,
     /// With `stream`: client headers forwarded on top of Content-Type and Accept.
     forward_headers: Option<Vec<String>>,
+    /// With `stream`: pass the request body through as it arrives instead of reading it whole first (no
+    /// `max_body`): git smart HTTP, where a push's pack has no size limit and no declared length.
+    #[serde(default)]
+    stream_body: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,8 +284,10 @@ pub struct Route {
 pub struct StreamRoute {
     /// A call that moves no bytes for this long (waiting for the reply included) is cut off.
     pub idle: Duration,
-    /// Largest request body, in bytes.
+    /// Largest request body, in bytes (not with `stream_body`).
     pub max_body: usize,
+    /// The request body streams through unbuffered, whatever its size.
+    pub stream_body: bool,
     /// Extra client headers forwarded upstream (lowercase).
     pub forward_headers: Vec<String>,
 }
@@ -316,8 +322,12 @@ fn check_stream(
     stream_idle: Option<String>,
     max_body: Option<String>,
     forward_headers: Option<Vec<String>>,
+    stream_body: bool,
     auth_header: &str,
 ) -> Result<StreamRoute, String> {
+    if stream_body && max_body.is_some() {
+        return Err("stream_body has no size limit: leave out max_body".into());
+    }
     let idle = match stream_idle {
         Some(d) => bounded(&d, "stream_idle", Duration::from_secs(24 * 3600))?,
         None => DEFAULT_STREAM_IDLE,
@@ -353,6 +363,7 @@ fn check_stream(
     Ok(StreamRoute {
         idle,
         max_body,
+        stream_body,
         forward_headers: headers,
     })
 }
@@ -851,13 +862,6 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 ));
             }
             let stream = if r.stream {
-                // the stream scrubber holds one secret; a Basic service has two (the key and its encoded pair)
-                if s.auth.basic.is_some() {
-                    return Err(format!(
-                        "service {name}: route {:?}: stream isn't available with auth.basic",
-                        r.prefix
-                    ));
-                }
                 if allow.is_empty() {
                     return Err(format!(
                         "service {name}: route {:?}: stream needs allow rules (key-in-header routes only)",
@@ -865,13 +869,23 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     ));
                 }
                 Some(
-                    check_stream(r.stream_idle, r.max_body, r.forward_headers, &s.auth.header)
-                        .map_err(|e| format!("service {name}: route {:?}: {e}", r.prefix))?,
+                    check_stream(
+                        r.stream_idle,
+                        r.max_body,
+                        r.forward_headers,
+                        r.stream_body,
+                        &s.auth.header,
+                    )
+                    .map_err(|e| format!("service {name}: route {:?}: {e}", r.prefix))?,
                 )
             } else {
-                if r.stream_idle.is_some() || r.max_body.is_some() || r.forward_headers.is_some() {
+                if r.stream_idle.is_some()
+                    || r.max_body.is_some()
+                    || r.forward_headers.is_some()
+                    || r.stream_body
+                {
                     return Err(format!(
-                        "service {name}: route {:?}: stream_idle, max_body and forward_headers need stream = true",
+                        "service {name}: route {:?}: stream_idle, max_body, forward_headers and stream_body need stream = true",
                         r.prefix
                     ));
                 }
@@ -1369,6 +1383,23 @@ allow = ["GET /{{collection}}/_apis/projects"]
         let c = parse(&base("{ basic = { user = \"bot\" } }", "")).unwrap();
         assert_eq!(c.services["ado"].basic.as_deref(), Some("bot"));
         assert!(parse(RUNPOD).unwrap().services["runpod"].basic.is_none());
+        // git smart HTTP: a stream route on a Basic service, bodies passed through
+        let c = parse(&base(
+            "{ basic = {} }",
+            "stream = true\nstream_body = true\nforward_headers = [\"Git-Protocol\", \"Content-Encoding\"]",
+        ))
+        .unwrap();
+        let st = c.services["ado"].routes[0].stream.as_ref().unwrap();
+        assert!(st.stream_body);
+        assert_eq!(st.forward_headers, ["git-protocol", "content-encoding"]);
+        let c = parse(&base("{ basic = {} }", "stream = true")).unwrap();
+        assert!(
+            !c.services["ado"].routes[0]
+                .stream
+                .as_ref()
+                .unwrap()
+                .stream_body
+        );
         for (auth, extra, why) in [
             ("{ basic = { user = \"a:b\" } }", "", "can't contain ':'"),
             ("{ basic = { user = \"a\\nb\" } }", "", "can't contain ':'"),
@@ -1384,7 +1415,12 @@ allow = ["GET /{{collection}}/_apis/projects"]
             ),
             ("{ basic = {}, sigv4 = {} }", "", "can't be combined"),
             ("{ basic = {}, b2 = {} }", "", "can't be combined"),
-            ("{ basic = {} }", "stream = true", "stream isn't available"),
+            ("{ basic = {} }", "stream_body = true", "need stream = true"),
+            (
+                "{ basic = {} }",
+                "stream = true\nstream_body = true\nmax_body = \"1MiB\"",
+                "leave out max_body",
+            ),
             ("{ basic = { password = \"x\" } }", "", "unknown field"),
         ] {
             let e = parse(&base(auth, extra)).unwrap_err();

@@ -598,10 +598,12 @@ pub(crate) async fn buffered_reply(
     }
 }
 
-/// Key-in-header route with `stream = true` (LLM APIs): the reply streams back as it arrives, scrubbed of the key on
-/// the fly, with no overall time limit: the connection's watchdog cuts the call after the route's `stream_idle`
-/// without bytes moving (connecting and waiting for the reply's start included; a Touch ID prompt is not). The request body (≤ the route's `max_body`) is
-/// read whole first, before the key.
+/// Key-in-header route with `stream = true` (LLM APIs, git smart HTTP): the reply streams back as it arrives,
+/// scrubbed of the key on the fly (for Basic also of its encoded pair), with no overall time limit: the connection's
+/// watchdog cuts the call after the route's `stream_idle` without bytes moving in either direction (connecting and
+/// waiting for the reply's start included; a Touch ID prompt is not). The request body (≤ the route's `max_body`) is
+/// read whole first, before the key; with `stream_body` it is passed through as it arrives instead, whatever its
+/// size, and isn't read until the service is unlocked.
 #[allow(clippy::too_many_arguments)]
 async fn forward_stream(
     vault: &Arc<Vault>,
@@ -626,17 +628,32 @@ async fn forward_stream(
         return reply(StatusCode::METHOD_NOT_ALLOWED, "bad method");
     };
     let (parts, body) = req.into_parts();
-    if parts
+    let declared = match parts
         .headers
         .get("content-length")
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|n| n > st.max_body as u64)
+        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()))
     {
-        return reply(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-    }
-    let body = match read_body(body, st.max_body, IDLE).await {
-        Ok(b) => b,
-        Err(r) => return r,
+        None => None,
+        Some(Some(n)) => Some(n),
+        Some(None) => return reply(StatusCode::BAD_REQUEST, "bad content-length"),
+    };
+    let body = if st.stream_body {
+        match declared {
+            // neither Content-Length nor chunked: HTTP/1.1 says the body is empty
+            None if !parts.headers.contains_key("transfer-encoding") => {
+                Outgoing::Small(Bytes::new())
+            }
+            Some(0) => Outgoing::Small(Bytes::new()),
+            n => Outgoing::Unsized(body, n),
+        }
+    } else {
+        if declared.is_some_and(|n| n > st.max_body as u64) {
+            return reply(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+        }
+        match read_body(body, st.max_body, IDLE).await {
+            Ok(b) => Outgoing::Small(b),
+            Err(r) => return r,
+        }
     };
 
     // allowed: from now on the watchdog decides (the route's idle limit, no overall one); a Touch ID prompt and
@@ -655,11 +672,19 @@ async fn forward_stream(
         url.push('?');
         url.push_str(q);
     }
-    let auth = Zeroizing::new(svc.auth_format.replace("{key}", &key));
+    let auth = match &svc.basic {
+        Some(user) => crate::basic::credential(user, &key),
+        None => Zeroizing::new(svc.auth_format.replace("{key}", &key)),
+    };
     let Ok(mut auth_value) = reqwest::header::HeaderValue::from_str(&auth) else {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, "bad auth header");
     };
     auth_value.set_sensitive(true);
+    // Scrubbed from the reply: the key, and for Basic also the encoded pair, which decodes back to it.
+    let mut secrets: Vec<&[u8]> = vec![key.as_bytes()];
+    if svc.basic.is_some() {
+        secrets.push(&auth.as_bytes()[crate::basic::PREFIX.len()..]);
+    }
     let mut out = http
         .request(m, &url)
         .header(svc.auth_header.as_str(), auth_value)
@@ -673,9 +698,23 @@ async fn forward_stream(
             out = out.header(n, v.clone());
         }
     }
-    if !body.is_empty() {
-        out = out.body(body);
-    }
+    let out = match body {
+        Outgoing::Small(b) if b.is_empty() => out,
+        Outgoing::Small(b) => out.body(b),
+        // every chunk handed on is progress for the watchdog; a client that stops sending is cut by it
+        Outgoing::Unsized(body, n) => {
+            let moved = progress.clone();
+            let chunks = body
+                .into_data_stream()
+                .inspect_ok(move |_: &Bytes| moved.touch());
+            let out = match n {
+                Some(n) => out.header("content-length", n),
+                None => out,
+            };
+            out.body(reqwest::Body::wrap_stream(chunks))
+        }
+        Outgoing::Stream(..) => unreachable!("stream routes don't build counted bodies"),
+    };
     let res = match out.send().await {
         Ok(r) => r,
         Err(e) => return upstream_failed(&e),
@@ -709,15 +748,18 @@ async fn forward_stream(
     let mut b = Response::builder().status(res.status().as_u16());
     for n in ["content-type", "retry-after"] {
         if let Some(v) = res.headers().get(n)
-            && let Ok(v) =
-                hyper::header::HeaderValue::from_bytes(&scrub(v.as_bytes(), key.as_bytes()))
+            && let Ok(v) = hyper::header::HeaderValue::from_bytes(
+                &secrets
+                    .iter()
+                    .fold(v.as_bytes().to_vec(), |acc, s| scrub(&acc, s)),
+            )
         {
             b = b.header(n, v);
         }
     }
     let stream = Scrubbed {
         inner: Box::pin(res.bytes_stream()),
-        scrubber: Scrubber::new(key.as_bytes()),
+        scrubbers: secrets.iter().map(|s| Scrubber::new(s)).collect(),
         progress: progress.clone(),
         log: vault.cfg.log.clone(),
         what,
@@ -730,7 +772,8 @@ async fn forward_stream(
 /// breaks off is an error to the client (never a short success) and gets its own log line.
 struct Scrubbed<S> {
     inner: S,
-    scrubber: Scrubber,
+    /// One per secret, in a chain: each sees what the one before let through.
+    scrubbers: Vec<Scrubber>,
     progress: Arc<Progress>,
     log: std::path::PathBuf,
     what: String,
@@ -757,7 +800,10 @@ where
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(c))) => {
                     this.progress.touch();
-                    let out = this.scrubber.push(&c);
+                    let out = this
+                        .scrubbers
+                        .iter_mut()
+                        .fold(c.to_vec(), |acc, s| s.push(&acc));
                     if !out.is_empty() {
                         return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
                     }
@@ -772,7 +818,12 @@ where
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    let rest = this.scrubber.finish();
+                    // what each held back goes through the ones after it, then they give up their own
+                    let mut rest = Vec::new();
+                    for s in this.scrubbers.iter_mut() {
+                        rest = s.push(&rest);
+                        rest.extend(s.finish());
+                    }
                     return Poll::Ready(if rest.is_empty() {
                         None
                     } else {
@@ -1129,6 +1180,9 @@ async fn forward_s3(
 pub(crate) enum Outgoing {
     Small(Bytes),
     Stream(Incoming, u64),
+    /// Streamed from the client as it comes, with its length if the client declared one (stream routes with
+    /// `stream_body`)
+    Unsized(Incoming, Option<u64>),
 }
 
 /// Why `send_watched` has no reply: the request failed (`error`), or no reply came within the reply clock
@@ -1166,6 +1220,7 @@ pub(crate) async fn send_watched(
             on_sent();
             if b.is_empty() { out } else { out.body(b) }
         }
+        Outgoing::Unsized(..) => unreachable!("only stream routes pass bodies through uncounted"),
         Outgoing::Stream(body, n) => {
             // counted, not waited for: hyper stops polling the body once Content-Length bytes are out, so the
             // stream's own end may never be seen
